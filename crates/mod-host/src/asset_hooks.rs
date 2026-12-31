@@ -293,6 +293,12 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         P: AsRef<Path>,
         F: Fn(PCWSTR) -> bool,
     {
+        // The cache directory is not guaranteed to exist (nothing else creates it).
+        // Create it before mounting anything, so that failing to open the cache file
+        // later cannot leave a half-mounted stub device behind.
+        std::fs::create_dir_all(cache_path.as_ref())
+            .with_context(|| "creating boot boost cache directory")?;
+
         let mut device_manager = DlDeviceManager::lock(locate_device_manager(exe)?);
 
         let expanded = unsafe { device_manager.expand_path(bhd_path.as_wide()) };
