@@ -2,7 +2,7 @@ use std::{
     alloc::{GlobalAlloc, Layout},
     ffi::OsString,
     fs::OpenOptions,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
     ptr::NonNull,
@@ -26,7 +26,7 @@ use me3_mod_protocol::Game;
 use miniz_oxide::{
     deflate::compress_to_vec,
     inflate::stream::{inflate, InflateState},
-    DataFormat, MZFlush,
+    DataFormat, MZFlush, MZStatus,
 };
 use pkcs1::der::Decode;
 use rdvec::{RawVec, Vec as DynVec};
@@ -363,42 +363,31 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
         // If the length of the cached file is zero the file has just been created.
         // If the length does not match there was an error writing the cache or a hash collision.
-        if let Some(cached_len) = cached_len
-            && let Some(original_len) = original_len
-            && cached_len == original_len
-        {
-            let cached_len = cached_len as usize;
+        // If the contents fail to decompress the cache was only partially written.
+        // In all cases, fall back to the original file and write the cache anew.
+        let cached_contents = cached_len
+            .filter(|cached_len| Some(*cached_len) == original_len)
+            .and_then(|cached_len| {
+                read_cached_contents(&mut cached, cached_len as usize, &allocator)
+                    .inspect_err(|e| warn!("error" = &**e, "discarding invalid cache file"))
+                    .ok()
+            });
 
-            let mut compressed = vec![];
-            cached.read_to_end(&mut compressed)?;
-
-            // Opened a cached decrypted file, read, decompress and assign its contents.
-            // Use the game's own allocator as it will be freed with it later.
-            let buf = unsafe {
-                let ptr = NonNull::new(
-                    allocator.alloc(Layout::from_size_align_unchecked(cached_len, 4096)),
-                )
-                .ok_or_eyre("failed to allocate buffer for cached file")?;
-
-                slice::from_raw_parts_mut(ptr.as_ptr(), cached_len)
-            };
-
-            let mut state = InflateState::new_boxed(DataFormat::Raw);
-            inflate(&mut state, &compressed, buf, MZFlush::Finish)
-                .status
-                .map_err(|e| eyre!("`miniz_oxide::inflate` failed with status={e:?}"))?;
-
+        if let Some(buf) = cached_contents {
+            // Opened a cached decrypted file, assign its decompressed contents.
             unsafe {
                 device
                     .as_mut()
                     .as_mut_bhd_holder_unchecked()
-                    .assign_bhd_contents(buf.as_mut_ptr().cast());
+                    .assign_bhd_contents(buf.as_ptr().cast());
             }
 
             VFS_MOUNTS.lock().unwrap().append(new_mounts);
         } else {
             // Clear the file and let the game decrypt the original, before caching it.
+            // Truncating does not move the cursor, which is past the length read above.
             cached.set_len(0)?;
+            cached.rewind()?;
 
             let snap = device_manager.snapshot()?;
 
@@ -429,6 +418,39 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         }
 
         Ok(())
+    }
+
+    /// Decompresses the remainder of a cache file into a buffer allocated by the game's
+    /// own allocator, as it will be freed with it later.
+    fn read_cached_contents<R: Read>(
+        cached: &mut R,
+        len: usize,
+        allocator: &DlStdAllocator,
+    ) -> Result<NonNull<u8>, eyre::Error> {
+        let mut compressed = vec![];
+        cached.read_to_end(&mut compressed)?;
+
+        let layout = Layout::from_size_align(len, 4096)?;
+
+        let ptr = NonNull::new(unsafe { allocator.alloc(layout) })
+            .ok_or_eyre("failed to allocate buffer for cached file")?;
+
+        let buf = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+
+        let mut state = InflateState::new_boxed(DataFormat::Raw);
+        let result = inflate(&mut state, &compressed, buf, MZFlush::Finish);
+
+        if result.status != Ok(MZStatus::StreamEnd) || result.bytes_written != len {
+            unsafe { allocator.dealloc(ptr.as_ptr(), layout) };
+
+            return Err(eyre!(
+                "`miniz_oxide::inflate` failed with status={:?}, {} of {len} bytes written",
+                result.status,
+                result.bytes_written,
+            ));
+        }
+
+        Ok(ptr)
     }
 
     fn key_size_from_pem_c_str(key_c_str: PCSTR) -> Result<usize, eyre::Error> {
