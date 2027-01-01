@@ -11,7 +11,7 @@ use std::{
 };
 
 use base64::{prelude::BASE64_STANDARD, Engine};
-use eyre::{eyre, Context, OptionExt};
+use eyre::OptionExt;
 use me3_binary_analysis::{fd4_step::Fd4StepTables, rtti::ClassMap};
 use me3_launcher_attach_protocol::AttachConfig;
 use me3_mod_host_assets::{
@@ -281,6 +281,11 @@ fn hook_set_path(
 
 #[instrument(name = "mount_ebl", skip_all)]
 fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(), eyre::Error> {
+    // Creating an `eyre::Report` captures a backtrace. Inside of this hook that unwinds through
+    // the game's own frames, which can fault in the unwinder and then fault again on every attempt
+    // to handle the exception, until the stack overflows. Use plain errors without a backtrace.
+    type PlainError = Box<dyn std::error::Error + Send + Sync>;
+
     fn load_cached_ebl<P, F>(
         exe: Executable,
         cache_path: P,
@@ -288,16 +293,16 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         key_c_str: PCSTR,
         allocator: DlStdAllocator,
         trampoline: F,
-    ) -> Result<(), eyre::Error>
+    ) -> Result<(), PlainError>
     where
         P: AsRef<Path>,
         F: Fn(PCWSTR) -> bool,
     {
         // The cache directory is not guaranteed to exist (nothing else creates it).
-        // Create it before mounting anything, so that failing to open the cache file
-        // later cannot leave a half-mounted stub device behind.
+        // Create it before mounting anything, so that a failure does not leave a stub
+        // device behind.
         std::fs::create_dir_all(cache_path.as_ref())
-            .with_context(|| "creating boot boost cache directory")?;
+            .map_err(|e| format!("creating boot boost cache directory: {e}"))?;
 
         let mut device_manager = DlDeviceManager::lock(locate_device_manager(exe)?);
 
@@ -319,7 +324,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         // Write a temporary file with the size of a single block and have the
         // game decrypt it, which creates an EblFileDevice and lets us read
         // the original file size.
-        let mut stub_file = NamedTempFile::new().with_context(|| "creating stub file")?;
+        let mut stub_file = NamedTempFile::new().map_err(|e| format!("creating stub file: {e}"))?;
         stub_file.write_all(&original[..Ord::min(pub_key_size, original.len())])?;
 
         let snap = device_manager.snapshot()?;
@@ -328,10 +333,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
         let new_mounts = device_manager.extract_new(snap);
 
-        let mut device = new_mounts
-            .devices()
-            .next()
-            .ok_or_eyre("no devices were added")?;
+        let mut device = new_mounts.devices().next().ok_or("no devices were added")?;
 
         let original_len = unsafe {
             device
@@ -395,17 +397,14 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
             let new_mounts = device_manager.extract_new(snap);
 
-            let device = new_mounts
-                .devices()
-                .next()
-                .ok_or_eyre("no devices were added")?;
+            let device = new_mounts.devices().next().ok_or("no devices were added")?;
 
             let header = unsafe {
                 device
                     .as_ref()
                     .as_bhd_holder_unchecked()
                     .bhd_header()
-                    .ok_or_eyre("BHD header is null")?
+                    .ok_or("BHD header is null")?
             };
 
             VFS_MOUNTS.lock().unwrap().append(new_mounts);
@@ -426,14 +425,14 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         cached: &mut R,
         len: usize,
         allocator: &DlStdAllocator,
-    ) -> Result<NonNull<u8>, eyre::Error> {
+    ) -> Result<NonNull<u8>, PlainError> {
         let mut compressed = vec![];
         cached.read_to_end(&mut compressed)?;
 
         let layout = Layout::from_size_align(len, 4096)?;
 
         let ptr = NonNull::new(unsafe { allocator.alloc(layout) })
-            .ok_or_eyre("failed to allocate buffer for cached file")?;
+            .ok_or("failed to allocate buffer for cached file")?;
 
         let buf = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
 
@@ -443,17 +442,17 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         if result.status != Ok(MZStatus::StreamEnd) || result.bytes_written != len {
             unsafe { allocator.dealloc(ptr.as_ptr(), layout) };
 
-            return Err(eyre!(
+            return Err(format!(
                 "`miniz_oxide::inflate` failed with status={:?}, {} of {len} bytes written",
-                result.status,
-                result.bytes_written,
-            ));
+                result.status, result.bytes_written,
+            )
+            .into());
         }
 
         Ok(ptr)
     }
 
-    fn key_size_from_pem_c_str(key_c_str: PCSTR) -> Result<usize, eyre::Error> {
+    fn key_size_from_pem_c_str(key_c_str: PCSTR) -> Result<usize, PlainError> {
         let key_str = unsafe { str::from_utf8(key_c_str.as_bytes())? };
 
         let mut lines = key_str.lines();
@@ -461,12 +460,12 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         let _ = lines
             .next()
             .filter(|str| *str == "-----BEGIN RSA PUBLIC KEY-----")
-            .ok_or_eyre("malformed PEM")?;
+            .ok_or("malformed PEM")?;
 
         let _ = lines
             .next_back()
             .filter(|str| *str == "-----END RSA PUBLIC KEY-----")
-            .ok_or_eyre("malformed PEM")?;
+            .ok_or("malformed PEM")?;
 
         let is_base64char = |c: &char| c.is_ascii_alphanumeric() | ['+', '/', '='].contains(c);
 
@@ -481,7 +480,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         Ok(size)
     }
 
-    fn invoke_trampoline<S, F>(trampoline: &F, bhd_path: S) -> Result<(), eyre::Error>
+    fn invoke_trampoline<S, F>(trampoline: &F, bhd_path: S) -> Result<(), PlainError>
     where
         S: AsRef<Path>,
         F: Fn(PCWSTR) -> bool,
@@ -493,7 +492,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
         match trampoline(PCWSTR::from_raw(bhd_path.as_ptr())) {
             true => Ok(()),
-            false => Err(eyre!("trampoline returned null")),
+            false => Err("trampoline returned null".into()),
         }
     }
 
@@ -530,7 +529,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
                         let new = device_manager.extract_new(snap);
                         VFS_MOUNTS.lock().unwrap().append(new);
                     }
-                    Err(e) => error!("error" = &*eyre!(e), "snapshot error"),
+                    Err(e) => error!("error" = %e, "snapshot error"),
                 }
 
                 result
