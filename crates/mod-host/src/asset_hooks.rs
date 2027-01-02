@@ -2,7 +2,7 @@ use std::{
     alloc::{GlobalAlloc, Layout},
     ffi::OsString,
     fs::OpenOptions,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
     ptr::NonNull,
@@ -11,7 +11,7 @@ use std::{
 };
 
 use base64::{prelude::BASE64_STANDARD, Engine};
-use eyre::{eyre, Context, OptionExt};
+use eyre::OptionExt;
 use me3_binary_analysis::{fd4_step::Fd4StepTables, rtti::ClassMap};
 use me3_launcher_attach_protocol::AttachConfig;
 use me3_mod_host_assets::{
@@ -26,7 +26,7 @@ use me3_mod_protocol::Game;
 use miniz_oxide::{
     deflate::compress_to_vec,
     inflate::stream::{inflate, InflateState},
-    DataFormat, MZFlush,
+    DataFormat, MZFlush, MZStatus,
 };
 use pkcs1::der::Decode;
 use rdvec::{RawVec, Vec as DynVec};
@@ -281,6 +281,11 @@ fn hook_set_path(
 
 #[instrument(name = "mount_ebl", skip_all)]
 fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(), eyre::Error> {
+    // Creating an `eyre::Report` captures a backtrace. Inside of this hook that unwinds through
+    // the game's own frames, which can fault in the unwinder and then fault again on every attempt
+    // to handle the exception, until the stack overflows. Use plain errors without a backtrace.
+    type PlainError = Box<dyn std::error::Error + Send + Sync>;
+
     fn load_cached_ebl<P, F>(
         exe: Executable,
         cache_path: P,
@@ -288,11 +293,17 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         key_c_str: PCSTR,
         allocator: DlStdAllocator,
         trampoline: F,
-    ) -> Result<(), eyre::Error>
+    ) -> Result<(), PlainError>
     where
         P: AsRef<Path>,
         F: Fn(PCWSTR) -> bool,
     {
+        // The cache directory is not guaranteed to exist (nothing else creates it).
+        // Create it up front, so that a failure falls back to the original BHD before
+        // doing any work.
+        std::fs::create_dir_all(cache_path.as_ref())
+            .map_err(|e| format!("creating boot boost cache directory: {e}"))?;
+
         let mut device_manager = DlDeviceManager::lock(locate_device_manager(exe)?);
 
         let expanded = unsafe { device_manager.expand_path(bhd_path.as_wide()) };
@@ -313,7 +324,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         // Write a temporary file with the size of a single block and have the
         // game decrypt it, which creates an EblFileDevice and lets us read
         // the original file size.
-        let mut stub_file = NamedTempFile::new().with_context(|| "creating stub file")?;
+        let mut stub_file = NamedTempFile::new().map_err(|e| format!("creating stub file: {e}"))?;
         stub_file.write_all(&original[..Ord::min(pub_key_size, original.len())])?;
 
         let snap = device_manager.snapshot()?;
@@ -322,10 +333,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
         let new_mounts = device_manager.extract_new(snap);
 
-        let mut device = new_mounts
-            .devices()
-            .next()
-            .ok_or_eyre("no devices were added")?;
+        let mut device = new_mounts.devices().next().ok_or("no devices were added")?;
 
         let original_len = unsafe {
             device
@@ -357,42 +365,31 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
         // If the length of the cached file is zero the file has just been created.
         // If the length does not match there was an error writing the cache or a hash collision.
-        if let Some(cached_len) = cached_len
-            && let Some(original_len) = original_len
-            && cached_len == original_len
-        {
-            let cached_len = cached_len as usize;
+        // If the contents fail to decompress the cache was only partially written.
+        // In all cases, fall back to the original file and write the cache anew.
+        let cached_contents = cached_len
+            .filter(|cached_len| Some(*cached_len) == original_len)
+            .and_then(|cached_len| {
+                read_cached_contents(&mut cached, cached_len as usize, &allocator)
+                    .inspect_err(|e| warn!("error" = &**e, "discarding invalid cache file"))
+                    .ok()
+            });
 
-            let mut compressed = vec![];
-            cached.read_to_end(&mut compressed)?;
-
-            // Opened a cached decrypted file, read, decompress and assign its contents.
-            // Use the game's own allocator as it will be freed with it later.
-            let buf = unsafe {
-                let ptr = NonNull::new(
-                    allocator.alloc(Layout::from_size_align_unchecked(cached_len, 4096)),
-                )
-                .ok_or_eyre("failed to allocate buffer for cached file")?;
-
-                slice::from_raw_parts_mut(ptr.as_ptr(), cached_len)
-            };
-
-            let mut state = InflateState::new_boxed(DataFormat::Raw);
-            inflate(&mut state, &compressed, buf, MZFlush::Finish)
-                .status
-                .map_err(|e| eyre!("`miniz_oxide::inflate` failed with status={e:?}"))?;
-
+        if let Some(buf) = cached_contents {
+            // Opened a cached decrypted file, assign its decompressed contents.
             unsafe {
                 device
                     .as_mut()
                     .as_mut_bhd_holder_unchecked()
-                    .assign_bhd_contents(buf.as_mut_ptr().cast());
+                    .assign_bhd_contents(buf.as_ptr().cast());
             }
 
             VFS_MOUNTS.lock().unwrap().append(new_mounts);
         } else {
             // Clear the file and let the game decrypt the original, before caching it.
+            // Truncating does not move the cursor, which is past the length read above.
             cached.set_len(0)?;
+            cached.rewind()?;
 
             let snap = device_manager.snapshot()?;
 
@@ -400,17 +397,14 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
             let new_mounts = device_manager.extract_new(snap);
 
-            let device = new_mounts
-                .devices()
-                .next()
-                .ok_or_eyre("no devices were added")?;
+            let device = new_mounts.devices().next().ok_or("no devices were added")?;
 
             let header = unsafe {
                 device
                     .as_ref()
                     .as_bhd_holder_unchecked()
                     .bhd_header()
-                    .ok_or_eyre("BHD header is null")?
+                    .ok_or("BHD header is null")?
             };
 
             VFS_MOUNTS.lock().unwrap().append(new_mounts);
@@ -425,7 +419,46 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         Ok(())
     }
 
-    fn key_size_from_pem_c_str(key_c_str: PCSTR) -> Result<usize, eyre::Error> {
+    /// Decompresses the remainder of a cache file into a buffer allocated by the game's
+    /// own allocator, as it will be freed with it later.
+    fn read_cached_contents<R: Read>(
+        cached: &mut R,
+        len: usize,
+        allocator: &DlStdAllocator,
+    ) -> Result<NonNull<u8>, PlainError> {
+        // Allocating a zero-sized layout is undefined behavior.
+        if len == 0 {
+            return Err("cached file length is zero".into());
+        }
+
+        let mut compressed = vec![];
+        cached.read_to_end(&mut compressed)?;
+
+        let layout = Layout::from_size_align(len, 4096)?;
+
+        // Zeroed, as a slice must not refer to uninitialized memory.
+        let ptr = NonNull::new(unsafe { allocator.alloc_zeroed(layout) })
+            .ok_or("failed to allocate buffer for cached file")?;
+
+        let buf = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+
+        let mut state = InflateState::new_boxed(DataFormat::Raw);
+        let result = inflate(&mut state, &compressed, buf, MZFlush::Finish);
+
+        if result.status != Ok(MZStatus::StreamEnd) || result.bytes_written != len {
+            unsafe { allocator.dealloc(ptr.as_ptr(), layout) };
+
+            return Err(format!(
+                "`miniz_oxide::inflate` failed with status={:?}, {} of {len} bytes written",
+                result.status, result.bytes_written,
+            )
+            .into());
+        }
+
+        Ok(ptr)
+    }
+
+    fn key_size_from_pem_c_str(key_c_str: PCSTR) -> Result<usize, PlainError> {
         let key_str = unsafe { str::from_utf8(key_c_str.as_bytes())? };
 
         let mut lines = key_str.lines();
@@ -433,12 +466,12 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         let _ = lines
             .next()
             .filter(|str| *str == "-----BEGIN RSA PUBLIC KEY-----")
-            .ok_or_eyre("malformed PEM")?;
+            .ok_or("malformed PEM")?;
 
         let _ = lines
             .next_back()
             .filter(|str| *str == "-----END RSA PUBLIC KEY-----")
-            .ok_or_eyre("malformed PEM")?;
+            .ok_or("malformed PEM")?;
 
         let is_base64char = |c: &char| c.is_ascii_alphanumeric() | ['+', '/', '='].contains(c);
 
@@ -453,7 +486,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         Ok(size)
     }
 
-    fn invoke_trampoline<S, F>(trampoline: &F, bhd_path: S) -> Result<(), eyre::Error>
+    fn invoke_trampoline<S, F>(trampoline: &F, bhd_path: S) -> Result<(), PlainError>
     where
         S: AsRef<Path>,
         F: Fn(PCWSTR) -> bool,
@@ -465,7 +498,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
 
         match trampoline(PCWSTR::from_raw(bhd_path.as_ptr())) {
             true => Ok(()),
-            false => Err(eyre!("trampoline returned null")),
+            false => Err("trampoline returned null".into()),
         }
     }
 
@@ -502,7 +535,7 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
                         let new = device_manager.extract_new(snap);
                         VFS_MOUNTS.lock().unwrap().append(new);
                     }
-                    Err(e) => error!("error" = &*eyre!(e), "snapshot error"),
+                    Err(e) => error!("error" = %e, "snapshot error"),
                 }
 
                 result
