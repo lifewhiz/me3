@@ -299,8 +299,8 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         F: Fn(PCWSTR) -> bool,
     {
         // The cache directory is not guaranteed to exist (nothing else creates it).
-        // Create it before mounting anything, so that a failure does not leave a stub
-        // device behind.
+        // Create it up front, so that a failure falls back to the original BHD before
+        // doing any work.
         std::fs::create_dir_all(cache_path.as_ref())
             .map_err(|e| format!("creating boot boost cache directory: {e}"))?;
 
@@ -426,12 +426,18 @@ fn hook_mount_ebl(attach_config: Arc<AttachConfig>, exe: Executable) -> Result<(
         len: usize,
         allocator: &DlStdAllocator,
     ) -> Result<NonNull<u8>, PlainError> {
+        // Allocating a zero-sized layout is undefined behavior.
+        if len == 0 {
+            return Err("cached file length is zero".into());
+        }
+
         let mut compressed = vec![];
         cached.read_to_end(&mut compressed)?;
 
         let layout = Layout::from_size_align(len, 4096)?;
 
-        let ptr = NonNull::new(unsafe { allocator.alloc(layout) })
+        // Zeroed, as a slice must not refer to uninitialized memory.
+        let ptr = NonNull::new(unsafe { allocator.alloc_zeroed(layout) })
             .ok_or("failed to allocate buffer for cached file")?;
 
         let buf = unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) };
